@@ -134,11 +134,11 @@ def efficient_event_sync(df, athlete_id, username, api_key):
     existing_events = get_existing_events(athlete_id, oldest_date, newest_date, username, api_key)
     desired_events = get_desired_events(df)
 
-    # 1. Create or Update events
+    # 1. Create or update events in one bulk request
+    events_to_sync = []
     for key, new_event in desired_events.items():
         old_event = existing_events.get(key)
         if old_event:
-            # Normalize all compared values for robust equality
             old_load = normalize(old_event.get('load_target', 0))
             old_time = normalize(old_event.get('time_target', 0))
             old_distance = normalize(old_event.get('distance_target', 0))
@@ -146,48 +146,41 @@ def efficient_event_sync(df, athlete_id, username, api_key):
             new_time = normalize(new_event['time_target'])
             new_distance = normalize(new_event['distance_target'])
 
-            # Log comparison for debugging
-            logging.debug(f"Comparing load_target: old={old_load}, new={new_load}")
-            logging.debug(f"Comparing time_target: old={old_time}, new={new_time}")
-            logging.debug(f"Comparing distance_target: old={old_distance}, new={new_distance}")
-
-            if (
+            changed = (
                 old_load != new_load or
                 old_time != new_time or
                 old_distance != new_distance
-            ):
-                url_put = f"https://intervals.icu/api/v1/athlete/{athlete_id}/events/{old_event['id']}"
-                put_data = {
-                    "load_target": new_event['load_target'],
-                    "time_target": new_event['time_target'],
-                    "distance_target": new_event['distance_target']
-                }
-                logging.info(f"Updating event {key}: {put_data}")
-                response_put = call_with_retries(requests.put, url_put, headers=API_headers, json=put_data, auth=HTTPBasicAuth(username, api_key))
-                if response_put.status_code == 200:
-                    logging.info(f"Updated event for {key}")
-                else:
-                    logging.error(f"Failed to update event for {key}: {response_put.status_code}")
-            else:
+            )
+            if not changed:
                 logging.info(f"No changes needed for event {key}")
+                continue
         else:
-            if any([new_event['load_target'] > 0, new_event['time_target'] > 0, new_event['distance_target'] > 0]):
-                url_post = f"https://intervals.icu/api/v1/athlete/{athlete_id}/events"
-                post_data = {
-                    "load_target": new_event['load_target'],
-                    "time_target": new_event['time_target'],
-                    "distance_target": new_event['distance_target'],
-                    "category": "TARGET",
-                    "type": new_event['type'],
-                    "name": "Weekly",
-                    "start_date_local": new_event['start_date_local']
-                }
-                logging.info(f"Creating event {key}: {post_data}")
-                response_post = call_with_retries(requests.post, url_post, headers=API_headers, json=post_data, auth=HTTPBasicAuth(username, api_key))
-                if response_post.status_code == 200:
-                    logging.info(f"Created new event for {key}")
-                else:
-                    logging.error(f"Failed to create event for {key}: {response_post.status_code}")
+            if not any(new_event[field] > 0 for field in ('load_target', 'time_target', 'distance_target')):
+                continue
+
+        event_data = {
+            **new_event,
+            'category': 'TARGET',
+            'name': (old_event.get('name') or 'Weekly') if old_event else 'Weekly'
+        }
+        events_to_sync.append(event_data)
+
+    if events_to_sync:
+        url_bulk = f"https://intervals.icu/api/v1/athlete/{athlete_id}/events/bulk"
+        logging.info(f"Syncing {len(events_to_sync)} ATP targets in one bulk request")
+        response_bulk = call_with_retries(
+            requests.post,
+            url_bulk,
+            headers=API_headers,
+            params={"upsertOnUid": "true"},
+            json=events_to_sync,
+            auth=HTTPBasicAuth(username, api_key)
+        )
+        if response_bulk.status_code in (200, 201, 204):
+            logging.info(f"Synced {len(events_to_sync)} ATP targets")
+        else:
+            logging.error(f"Failed to sync ATP targets: {response_bulk.status_code}")
+            return
 
     # 2. Delete events that are no longer needed
     for key, old_event in existing_events.items():
