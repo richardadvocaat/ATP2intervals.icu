@@ -41,6 +41,24 @@ def read_user_data(ATP_file_path, sheet_name="User_Data"):
     user_data = df.set_index('Key').to_dict()['Value']
     return user_data
 
+def parse_atp_date(date_str):
+    for fmt in ("%d-%m-%Y", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(str(date_str), fmt)
+        except ValueError:
+            continue
+    raise ValueError(f"Date '{date_str}' is not in a recognized format.")
+
+def read_ATP_period(ATP_file_path, sheet_name=ATP_sheet_Conditions):
+    df_cond = pd.read_excel(ATP_file_path, sheet_name=sheet_name, usecols="B:C")
+    cond_dict = dict(zip(df_cond.iloc[:, 0], df_cond.iloc[:, 1]))
+    start_date = parse_atp_date(cond_dict.get("Start_ATP"))
+    end_date = parse_atp_date(cond_dict.get("End_ATP"))
+    return (
+        start_date.strftime("%Y-%m-%dT00:00:00"),
+        end_date.strftime("%Y-%m-%dT00:00:00"),
+    )
+
 user_data = read_user_data(ATP_file_path)
 api_key = user_data.get('API_KEY', "yourapikey")
 username = user_data.get('USERNAME', "API_KEY")
