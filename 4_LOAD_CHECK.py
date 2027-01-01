@@ -11,15 +11,17 @@ def get_events(athlete_id, username, api_key, oldest_date, newest_date, category
         logging.error(f"Error fetching events for category {category}: {response.status_code}")
         return []
 
+def get_year_week(date):
+    week_number = (date.timetuple().tm_yday - 1 + datetime(date.year, 1, 1).weekday()) // 7 + 1
+    return f"{date.year}-{week_number:02d}"
+
 def calculate_weekly_type_loads(workouts, race_b_events, race_c_events):
     weekly_type_loads = {}
     for workout in workouts + race_b_events + race_c_events:
         if 'id' not in workout:
             continue
         date = datetime.strptime(workout['start_date_local'], "%Y-%m-%dT%H:%M:%S")
-        week = f"{date.isocalendar()[1]:02d}"  # Format week to two digits
-        year = date.isocalendar()[0]
-        year_week = f"{year}-{week}"
+        year_week = get_year_week(date)
         icu_training_load = workout.get('icu_training_load') or 0
         workout_type = workout.get('type', 'Unknown')
         if year_week not in weekly_type_loads:
@@ -35,9 +37,7 @@ def calculate_weekly_target_loads(target_loads):
         if 'id' not in target:
             continue
         date = datetime.strptime(target['start_date_local'], "%Y-%m-%dT%H:%M:%S")
-        week = f"{date.isocalendar()[1]:02d}"  # Format week to two digits
-        year = date.isocalendar()[0]
-        year_week = f"{year}-{week}"
+        year_week = get_year_week(date)
         load_target = target.get('load_target') or 0
         target_type = target.get('type', 'Unknown')
         if year_week not in weekly_target_loads:
@@ -46,6 +46,15 @@ def calculate_weekly_target_loads(target_loads):
             weekly_target_loads[year_week][target_type] = 0
         weekly_target_loads[year_week][target_type] += load_target
     return weekly_target_loads
+
+def ensure_period_weeks(weekly_type_loads, weekly_target_loads, start_date, end_date):
+    current_date = start_date.date()
+    end_date = end_date.date()
+    while current_date <= end_date:
+        year_week = get_year_week(current_date)
+        weekly_type_loads.setdefault(year_week, {})
+        weekly_target_loads.setdefault(year_week, {})
+        current_date += timedelta(days=1)
 
 def set_column_widths(sheet, df, start_col=1):
     for i, col in enumerate(df.columns, start=start_col):
@@ -127,6 +136,7 @@ def main():
     target_loads = get_events(athlete_id, username, api_key, oldest_date, newest_date, "TARGET")
     weekly_type_loads = calculate_weekly_type_loads(workouts, race_b_events, race_c_events)
     weekly_target_loads = calculate_weekly_target_loads(target_loads)
+    ensure_period_weeks(weekly_type_loads, weekly_target_loads, oldest_date, newest_date)
     export_to_excel(weekly_type_loads, weekly_target_loads, ATP_loadcheck_file_path)
 
 if __name__ == "__main__":
