@@ -141,30 +141,6 @@ def handle_period_name(period):
         return abbreviation_map[period]
     return period
 
-def create_note_event(start_date, end_date, description, period_name, athlete_id, username, api_key):
-    url_base = f"https://intervals.icu/api/v1/athlete/{athlete_id}"
-    url_post = f"{url_base}/events"
-    API_headers = {"Content-Type": "application/json"}
-
-    color = get_note_color(period_name)
-
-    post_data = {
-        "category": "NOTE",
-        "start_date_local": start_date.strftime("%Y-%m-%dT00:00:00"),
-        "end_date_local": (end_date + timedelta(days=1)).strftime("%Y-%m-%dT00:00:00"),  # Add an extra day
-        "name": f"{note_name_PERIOD} {period_name}",
-        "description": description,
-        "color": color
-    }
-
-    response_post = call_with_retries(
-        requests.post, url_post, headers=API_headers, json=post_data, auth=HTTPBasicAuth(username, api_key)
-    )
-    if response_post.status_code == 200:
-        logging.info(f"New event created from {start_date} to {end_date}!")
-    else:
-        logging.error(f"Error creating event: {response_post.status_code} - {response_post.text}")
-
 def get_first_a_event(df, note_event_date):
     note_date = datetime.strptime(note_event_date, "%Y-%m-%dT00:00:00")
     for index, row in df.iterrows():
@@ -232,6 +208,52 @@ def get_desired_period_notes(df):
             }
     return desired_notes
 
+def sync_period_notes(desired_notes, existing_notes, athlete_id, username, api_key):
+    events_to_sync = []
+
+    for key, desired_note in desired_notes.items():
+        existing_note = existing_notes.get(key)
+        if existing_note:
+            unchanged = (
+                existing_note.get("description", "") == desired_note["description"]
+                and existing_note.get("color", "") == desired_note["color"]
+            )
+            if unchanged:
+                logging.info(f"NOTE {desired_note['name']} is unchanged; no update needed.")
+                continue
+
+        event_data = {
+            "category": desired_note["category"],
+            "start_date_local": desired_note["start_date_local"],
+            "end_date_local": desired_note["end_date_local"],
+            "name": desired_note["name"],
+            "description": desired_note["description"],
+            "color": desired_note["color"]
+        }
+        if existing_note:
+            event_data["id"] = existing_note["id"]
+        events_to_sync.append(event_data)
+
+    if events_to_sync:
+        url_bulk = f"{url_base}/events/bulk".format(athlete_id=athlete_id)
+        logging.info(f"Syncing {len(events_to_sync)} period NOTE events in one bulk request")
+        response_bulk = call_with_retries(
+            requests.post,
+            url_bulk,
+            headers=API_headers,
+            params={"upsertOnUid": "true"},
+            json=events_to_sync,
+            auth=HTTPBasicAuth(username, api_key)
+        )
+        if response_bulk.status_code not in (200, 201, 204):
+            logging.error(
+                f"Failed to sync period NOTE events: {response_bulk.status_code} - "
+                f"{getattr(response_bulk, 'text', '')}"
+            )
+            return False
+        logging.info(f"Synced {len(events_to_sync)} period NOTE events")
+    return True
+
 def main():
     oldest_date, newest_date = read_ATP_period(ATP_file_path)
     oldest = pd.to_datetime(oldest_date)
@@ -269,38 +291,9 @@ def main():
     # Read all existing notes for this period and prefix
     existing_notes = get_existing_period_notes(athlete_id, oldest_date, newest_date, username, api_key, note_name_PERIOD)
 
-    # 1. Update existing notes if different, or create new notes
-    for key, desired_note in desired_notes.items():
-        existing_note = existing_notes.get(key)
-        if existing_note:
-            # Compare fields: description, color
-            if (
-                existing_note.get("description", "") != desired_note["description"]
-                or existing_note.get("color", "") != desired_note["color"]
-            ):
-                url_put = f"{url_base}/events/{existing_note['id']}".format(athlete_id=athlete_id)
-                put_data = {
-                    "description": desired_note["description"],
-                    "color": desired_note["color"]
-                }
-                response_put = call_with_retries(
-                    requests.put, url_put, headers=API_headers, json=put_data, auth=HTTPBasicAuth(username, api_key)
-                )
-                if response_put.status_code == 200:
-                    logging.info(f"Updated NOTE {desired_note['name']}")
-                else:
-                    logging.error(f"Failed to update NOTE {desired_note['name']}: {response_put.status_code}")
-            else:
-                logging.info(f"NOTE {desired_note['name']} is unchanged; no update needed.")
-        else:
-            # Create new NOTE
-            create_note_event(
-                pd.to_datetime(desired_note["start_date_local"]),
-                pd.to_datetime(desired_note["end_date_local"]) - timedelta(days=1),
-                desired_note["description"],
-                desired_note["period_name"],  # Pass full cleaned period name
-                athlete_id, username, api_key
-            )
+    # 1. Create new notes and update changed notes in one bulk request
+    if not sync_period_notes(desired_notes, existing_notes, athlete_id, username, api_key):
+        return
 
     # 2. Delete notes that are no longer needed
     for key, existing_note in existing_notes.items():
