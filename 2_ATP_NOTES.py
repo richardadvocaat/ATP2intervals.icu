@@ -88,7 +88,20 @@ def get_existing_note_events(athlete_id, username, api_key, oldest_date, newest_
     if response.status_code == 200:
         events = response.json()
         logging.info(f"Fetched existing NOTE events for athlete {athlete_id}")
-        return {ev['name']: ev for ev in events if ev['name'].startswith(prefix)}
+        existing = {}
+        for ev in events:
+            name = ev.get("name", "")
+            if not name.startswith(prefix):
+                continue
+            uid = ev.get("uid")
+            if not uid:
+                start_date = pd.to_datetime(ev.get("start_date_local"), errors="coerce")
+                if pd.isna(start_date):
+                    continue
+                iso_year, iso_week, _ = start_date.isocalendar()
+                uid = f"ATP-NOTE-{iso_year}-{iso_week}"
+            existing[uid] = ev
+        return existing
     logging.error(f"Failed to fetch existing NOTE events: {response.status_code}")
     return {}
 
@@ -148,6 +161,78 @@ def update_note_event(event_id, start_date, description, color, athlete_id, user
     else:
         logging.error(f"Error updating NOTE event: {note_ATP_name}, code={response_put.status_code}")
     time.sleep(parse_delay)
+
+def sync_note_events(desired_notes, existing_notes, athlete_id, username, api_key):
+    """Create and update ATP NOTE events in a single bulk request."""
+    events_to_sync = []
+    managed_fields = (
+        "category",
+        "start_date_local",
+        "end_date_local",
+        "name",
+        "description",
+        "not_on_fitness_chart",
+        "show_as_note",
+        "show_on_ctl_line",
+        "athlete_cannot_edit",
+        "color",
+        "for_week",
+        "uid"
+    )
+
+    for uid, desired_note in desired_notes.items():
+        existing_note = existing_notes.get(uid)
+        if existing_note:
+            fields_changed = any(
+                str(existing_note.get(field, "")).lower()
+                != str(desired_note.get(field, "")).lower()
+                for field in managed_fields
+            )
+            if not fields_changed:
+                logging.info(f"No NOTE update needed for week {desired_note['week']}")
+                continue
+
+        event_data = dict(desired_note)
+        event_data.pop("week", None)
+        if existing_note:
+            event_data["id"] = existing_note["id"]
+        events_to_sync.append(event_data)
+
+    if events_to_sync:
+        url_bulk = f"{url_base}/events/bulk"
+        logging.info(f"Syncing {len(events_to_sync)} ATP NOTE events in one bulk request")
+        response_bulk = call_with_retries(
+            requests.post,
+            url_bulk,
+            headers=API_headers,
+            params={"upsertOnUid": "true"},
+            json=events_to_sync,
+            auth=HTTPBasicAuth(username, api_key)
+        )
+        if response_bulk.status_code not in (200, 201, 204):
+            logging.error(
+                f"Failed to sync ATP NOTE events: "
+                f"{response_bulk.status_code} - {getattr(response_bulk, 'text', '')}"
+            )
+            return
+
+    for uid, existing_note in existing_notes.items():
+        if uid not in desired_notes:
+            url_del = f"{url_base}/events/{existing_note['id']}"
+            logging.info(f"Deleting obsolete NOTE event: {existing_note.get('name', uid)}")
+            response_del = call_with_retries(
+                requests.delete,
+                url_del,
+                headers=API_headers,
+                auth=HTTPBasicAuth(username, api_key)
+            )
+            if response_del.status_code == 200:
+                logging.info(f"Deleted NOTE event ID={existing_note['id']}")
+            else:
+                logging.error(
+                    f"Error deleting NOTE event ID={existing_note['id']}: "
+                    f"{response_del.status_code}"
+                )
 
 def get_first_a_event(df, note_event_date):
     note_date = datetime.strptime(note_event_date, "%Y-%m-%dT00:00:00")
@@ -333,7 +418,8 @@ def main():
     )
     weekly_loads = calculate_weekly_loads_vectorized(wellness_df)
 
-    # Main: create or update NOTE events per week
+    # Build all desired NOTE events for a single bulk sync
+    desired_notes = {}
     for index, row in df.iterrows():
         start_date = row['start_date_local'].strftime("%Y-%m-%dT00:00:00")
         week = row['start_date_local'].isocalendar()[1]
@@ -352,21 +438,24 @@ def main():
             description = race_focus_description
 
         desc_full = populate_description(description, first_a_event)
+        uid = f"ATP-NOTE-{year}-{week}"
+        desired_notes[uid] = {
+            "category": "NOTE",
+            "start_date_local": start_date,
+            "end_date_local": start_date,
+            "name": note_name,
+            "description": desc_full,
+            "not_on_fitness_chart": "true",
+            "show_as_note": "false",
+            "show_on_ctl_line": "false",
+            "athlete_cannot_edit": "false",
+            "color": note_color_ATP,
+            "for_week": "true",
+            "uid": uid,
+            "week": week
+        }
 
-        existing_note = existing_notes.get(note_name)
-
-        # Always create or update notes, even if nothing to mention
-        if existing_note:
-            # Only update if content is different
-            if existing_note['description'] != desc_full:
-                logging.info(f"Updating NOTE event for week {week}")
-                update_note_event(existing_note['id'], start_date, desc_full, note_color_ATP, athlete_id, username, api_key, week)
-            else:
-                logging.info(f"No NOTE update needed for week {week}")
-        else:
-            logging.info(f"Creating new NOTE event for week {week}")
-            create_note_event(start_date, desc_full, note_color_ATP, athlete_id, username, api_key, week)
-        time.sleep(parse_delay)
+    sync_note_events(desired_notes, existing_notes, athlete_id, username, api_key)
 
 if __name__ == "__main__":
     main()
