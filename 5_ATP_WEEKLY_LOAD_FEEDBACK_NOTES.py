@@ -47,10 +47,12 @@ def read_ATP_period(ATP_file_path, sheet_name=ATP_sheet_Conditions):
     return start_date, end_date, oldest_date, newest_date
 
 def get_previous_week(year, week):
-    if week == 1:
-        return year - 1, 52
-    else:
-        return year, week - 1
+    first_day = datetime(year, 1, 4)
+    first_monday = first_day - timedelta(days=first_day.isoweekday() - 1)
+    current_monday = first_monday + timedelta(weeks=week - 1)
+    previous_monday = current_monday - timedelta(days=7)
+    previous_iso = previous_monday.isocalendar()
+    return previous_iso[0], previous_iso[1]
 
 # --- Date Handling Based on ATP Period ---
 start_atp_date, end_atp_date, oldest_date_str, newest_date_str = read_ATP_period(ATP_file_path, sheet_name=ATP_sheet_Conditions)
@@ -155,9 +157,78 @@ def get_existing_feedback_notes(athlete_id, username, api_key, oldest_date, newe
         events = response.json()
         logging.info(f"Fetched existing feedback NOTE events for athlete {athlete_id}")
         prefix = note_name_template_FEEDBACK.split('{')[0]
-        return {ev['name']: ev for ev in events if ev.get('category') == 'NOTE' and ev.get('name', '').startswith(prefix)}
+        existing = {}
+        for ev in events:
+            if ev.get('category') != 'NOTE' or not ev.get('name', '').startswith(prefix):
+                continue
+            uid = ev.get('uid')
+            if not uid:
+                start = pd.to_datetime(ev.get('start_date_local'), errors='coerce')
+                if pd.isna(start):
+                    continue
+                iso_year, iso_week, _ = start.isocalendar()
+                previous_year, previous_week = get_previous_week(iso_year, iso_week)
+                uid = f"ATP-FEEDBACK-{previous_year}-{previous_week}"
+            existing[uid] = ev
+        return existing
     logging.error(f"Failed to fetch existing feedback NOTE events: {response.status_code}")
     return {}
+
+def sync_feedback_notes(desired_notes, existing_notes, athlete_id, username, api_key):
+    """Create and update feedback NOTE events in a single bulk request."""
+    events_to_sync = []
+    managed_fields = (
+        "category",
+        "start_date_local",
+        "end_date_local",
+        "name",
+        "description",
+        "not_on_fitness_chart",
+        "show_as_note",
+        "show_on_ctl_line",
+        "athlete_cannot_edit",
+        "color",
+        "for_week",
+        "uid"
+    )
+
+    for uid, desired_note in desired_notes.items():
+        existing_note = existing_notes.get(uid)
+        if existing_note:
+            fields_changed = any(
+                str(existing_note.get(field, "")).lower()
+                != str(desired_note.get(field, "")).lower()
+                for field in managed_fields
+            )
+            if not fields_changed:
+                logging.info(f"No feedback NOTE update needed for {desired_note['name']}")
+                continue
+
+        event_data = dict(desired_note)
+        event_data.pop("week", None)
+        if existing_note:
+            event_data["id"] = existing_note["id"]
+        events_to_sync.append(event_data)
+
+    if events_to_sync:
+        url_bulk = f"{url_base}/events/bulk"
+        logging.info(f"Syncing {len(events_to_sync)} feedback NOTE events in one bulk request")
+        response_bulk = call_with_retries(
+            requests.post,
+            url_bulk,
+            headers=API_headers,
+            params={"upsertOnUid": "true"},
+            json=events_to_sync,
+            auth=HTTPBasicAuth(username, api_key)
+        )
+        if response_bulk.status_code not in (200, 201, 204):
+            logging.error(
+                f"Failed to sync feedback NOTE events: "
+                f"{response_bulk.status_code} - {getattr(response_bulk, 'text', '')}"
+            )
+            return False
+
+    return True
 
 def update_note_event(event_id, start_date, description, color, athlete_id, username, api_key, last_week):
     url_put = f"{url_base}/events/{event_id}"
@@ -223,6 +294,8 @@ def main():
 
     # Determine desired feedback notes for each week
     desired_notes = {}
+    wellness_data = get_wellness_data(athlete_id, username, api_key, oldest_date, newest_date)
+    weekly_loads = calculate_weekly_loads(wellness_data)
     for index, row in df.iterrows():
         start_date = row['start_date_local'].date()
         if start_date > today:
@@ -233,8 +306,6 @@ def main():
         previous_year, previous_week = get_previous_week(year, week)
         previous_year_week = f"{previous_year}-{previous_week}"
         previous_week_sheet_load = df[df['year_week'] == previous_year_week]['Total_load_target'].sum()
-        wellness_data = get_wellness_data(athlete_id, username, api_key, oldest_date, newest_date)
-        weekly_loads = calculate_weekly_loads(wellness_data)
         previous_week_loads = weekly_loads.get(previous_year_week, {'ctlLoad': 0, 'atlLoad': 0})
         feedback_note_name = note_name_template_FEEDBACK.format(last_week=previous_week)
         if year == start_year and week == start_week:
@@ -242,26 +313,24 @@ def main():
         else:
             current_description = add_load_check_description(row, previous_week_loads, previous_week_sheet_load, "")
         full_description = populate_description(current_description)
-        desired_notes[feedback_note_name] = {
-            "start_date": start_date_str,
+        uid = f"ATP-FEEDBACK-{previous_year}-{previous_week}"
+        desired_notes[uid] = {
+            "category": "NOTE",
+            "start_date_local": start_date_str,
+            "end_date_local": start_date_str,
+            "name": feedback_note_name,
             "description": full_description,
+            "not_on_fitness_chart": "true",
+            "show_as_note": "false",
+            "show_on_ctl_line": "false",
+            "athlete_cannot_edit": "false",
             "color": note_color_FEEDBACK,
+            "for_week": "true",
+            "uid": uid,
             "week": previous_week
         }
 
-    # Sync notes: only create missing feedback NOTE events.
-    # Important: per request, do not update existing notes and do not delete notes.
-    for note_name, note in desired_notes.items():
-        ex_note = existing_notes.get(note_name)
-        if ex_note:
-            logging.info(f"Feedback NOTE already exists for {note_name}; skipping creation/update.")
-        else:
-            logging.info(f"Creating feedback NOTE event: {note_name}")
-            create_note_event(note["start_date"], note["description"], note["color"], athlete_id, username, api_key, note["week"])
-        time.sleep(parse_delay)
-
-    # We're intentionally NOT deleting obsolete notes and NOT updating existing notes.
-    # This script will only add new feedback NOTES when none exist for the week.
+    sync_feedback_notes(desired_notes, existing_notes, athlete_id, username, api_key)
 
 if __name__ == "__main__":
     main()
